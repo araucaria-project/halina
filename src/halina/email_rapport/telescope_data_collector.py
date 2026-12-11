@@ -246,11 +246,15 @@ class TelescopeDtaCollector:
                 header = content.get("header")
                 try:
                     date_obs = header["DATE-OBS"]
-                    ratio_no_bkg_1 = content["stars_presence"]["ratio_no_bkg"]["1"]
+                    stars_presence = content["stars_presence"]
+                    if stars_presence.get("stars_ok_ratio") is not None:
+                        ratio_no_bkg_1 = stars_presence["stars_ok_ratio"]
+                    else:
+                        ratio_no_bkg_1 = stars_presence["ratio_no_bkg"]["1"]
                     self.quality_qmap_data.append(QualityQmapPoint(
                         date=datetime.datetime.fromisoformat(date_obs), ratio_no_bkg_1=ratio_no_bkg_1
                     ))
-                except (LookupError, ValueError, TypeError):
+                except (LookupError, ValueError, TypeError, AttributeError):
                     pass
                 try:
                     jd = float(header.get("JD"))
