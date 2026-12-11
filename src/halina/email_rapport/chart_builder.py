@@ -1,12 +1,15 @@
 import asyncio
 import datetime
 import logging
-from typing import List, Dict, Union
+from typing import List, Dict, Union, Optional, Tuple
 
 import numpy as np
 import plotly.graph_objects as go
 from scipy.ndimage import gaussian_filter1d
+from scipy.stats import gaussian_kde
+from pyaraucaria.ephemeris import calculate_sun_rise_set
 
+from halina.email_rapport.data_collector_classes.clouds_point import CloudsPoint
 from halina.email_rapport.data_collector_classes.fwhm_point import FwhmPoint
 from halina.email_rapport.data_collector_classes.phot_zero_point import PhotZeroPoint
 from halina.email_rapport.data_collector_classes.power_point import PowerPoint
@@ -28,6 +31,28 @@ class ChartBuilder:
         'solar_power': {'color': '#FFA500', 'name': 'Solar [W]'},
         'power_consume': {'color': '#7CFC00', 'name': 'Consume [W]'}
     }
+    # the same colours as oca_monitor clouds chart, twilight: Sun above -18 deg, clouds not measured
+    _CLOUDS_STATE_COLORS = {'thin': '#f6ce46', 'veil': '#f6ce46', 'cloudy': '#f28c28', 'overcast': '#ea4d3d',
+                            'twilight': '#90caf9'}
+    _CLOUDS_YELLOW_COLOR = '#f6ce46'
+    _CLOUDS_RED_COLOR = '#ea4d3d'
+    _CLOUDS_BAND = (100, 112)  # state band above the shares of the sky [%]
+    _CLOUDS_MAX_GAP = datetime.timedelta(minutes=15)  # longer gaps break the areas
+    _CLOUDS_FRAME_MS = 2.4 * 60 * 1000  # width of one frame in the band
+    _DENSITY_POINTS = 200
+    _DENSITY_TO_HOUR = 15  # densities take the start of the chart up to this hour, before the night, next to the scale
+    _DENSITY_WIDTH = 0.125  # part of the chart width taken by the highest density, if the hour is out of the chart
+    _DENSITY_ALPHA = 0.3
+    _DENSITY_MAX_MARK = datetime.timedelta(hours=1)  # length of the line at the density maximum, from the scale
+    # Sun marks: golden gradient of the Sun before the sunset (after the sunrise), then a twilight band from 0 deg
+    # to -18 deg, nothing in the night
+    _TWILIGHT_ALT = -18
+    _TWILIGHT_COLOR = '#3f51b5'
+    _TWILIGHT_ALPHA = 0.15
+    _SUN_COLOR = '#f5b800'
+    _SUN_ALPHA = 0.35
+    _SUN_TIME = datetime.timedelta(minutes=30)
+    _SUN_STEPS = 20
 
     def __init__(self):
         self._title: str = "Weather"
@@ -40,11 +65,15 @@ class ChartBuilder:
         self._image_quality_qmap_byte = None
         self._image_phot_zero_byte = None
         self._image_power_byte = None
+        self._image_clouds_byte = None
         self._timezone_axes = 0
         self._data_fwhm: Dict[str, Dict[str, Union[str, List[FwhmPoint]]]] = {}
         self._data_quality_qmap: Dict[str, Dict[str, Union[str, List[QualityQmapPoint]]]] = {}
         self._data_phot_zero: Dict[str, Dict[str, Union[str, List[PhotZeroPoint]]]] = {}
         self._data_power: List[PowerPoint] = []
+        self._data_clouds: List[CloudsPoint] = []
+        self._site: Optional[Tuple[float, float, float]] = None  # lat, lon, elev
+        self._sun_marks: List[Tuple[datetime.datetime, datetime.datetime, str, float]] = []
 
     def get_image_wind_byte(self):
         return self._image_wind_byte
@@ -70,6 +99,9 @@ class ChartBuilder:
     def get_image_power_byte(self):
         return self._image_power_byte
 
+    def get_image_clouds_byte(self):
+        return self._image_clouds_byte
+
     def set_data_weather(self, data_weather: List[WeatherPoint]) -> None:
         self._data_weather = data_weather
 
@@ -85,6 +117,15 @@ class ChartBuilder:
     def set_data_phot_zero(self, data_phot_zero: Dict[str, Dict[str, Union[str, List[PhotZeroPoint]]]]) -> None:
         self._data_phot_zero = data_phot_zero
 
+    def set_site(self, lat: Optional[float], lon: Optional[float], elev: Optional[float]) -> None:
+        if lat is None or lon is None or elev is None:
+            self._site = None
+        else:
+            self._site = (lat, lon, elev)
+
+    def set_data_clouds(self, data_clouds: List[CloudsPoint]) -> None:
+        self._data_clouds = data_clouds
+
     def data_weather(self, data_weather: List[WeatherPoint]):
         self.set_data_weather(data_weather=data_weather)
         return self
@@ -96,6 +137,112 @@ class ChartBuilder:
         g = int(hex_color[2:4], 16)
         b = int(hex_color[4:6], 16)
         return f"rgba({r},{g},{b},{alpha})"
+
+    def add_densities(self, fig: go.Figure, data: Dict[str, Dict[str, Union[str, List[float]]]],
+                      start: datetime.datetime, end: datetime.datetime, mark_max: bool = False) -> None:
+        """
+        Add transparent density curves (gaussian KDE) of the values of each telescope, they grow from the left edge
+        of the chart (the scale) to _DENSITY_TO_HOUR. Density is multiplied by the number of values, so a telescope
+        with more frames has a bigger curve, like in a histogram.
+
+        :param fig: chart to add densities
+        :param data: {tel: {'color': color, 'values': values}}
+        :param start: start of the chart time axis
+        :param end: end of the chart time axis
+        :param mark_max: add a thin horizontal line at the density maximum of each telescope, from the scale,
+            _DENSITY_MAX_MARK long
+        """
+        density_to = start.replace(hour=self._DENSITY_TO_HOUR, minute=0, second=0, microsecond=0)
+        if start < density_to < end:
+            density_width = (density_to - start) / (end - start)
+        else:
+            density_width = self._DENSITY_WIDTH
+        all_values = []
+        for _tel_dat in data.values():
+            all_values += [v for v in _tel_dat['values'] if v is not None and np.isfinite(v)]
+        if not all_values:
+            return
+        grid = np.linspace(min(all_values), max(all_values), self._DENSITY_POINTS)
+        max_density = 0
+        maxima = []
+        for _tel, _tel_dat in data.items():
+            values = [v for v in _tel_dat['values'] if v is not None and np.isfinite(v)]
+            try:
+                density = gaussian_kde(values)(grid) * len(values)
+            except (ValueError, np.linalg.LinAlgError):
+                # too few or identical values
+                continue
+            max_density = max(max_density, float(density.max()))
+            maxima.append((float(density.max()), float(grid[np.argmax(density)]), _tel, _tel_dat['color']))
+            fig.add_trace(go.Scatter(
+                x=density,
+                y=grid,
+                xaxis="x2",
+                name=_tel,
+                showlegend=False,
+                mode="lines",
+                fill="tozerox",
+                fillcolor=self.hex_to_rgba(hex_color=_tel_dat['color'], alpha=self._DENSITY_ALPHA),
+                line=dict(width=0)
+            ))
+        if max_density == 0:
+            return
+        if mark_max:
+            # x2 axis spans the whole chart: max_density / density_width
+            mark = max_density / density_width * (self._DENSITY_MAX_MARK / (end - start))
+            for density_max, value_max, _tel, color in maxima:
+                fig.add_trace(go.Scatter(
+                    x=[0, mark],
+                    y=[value_max, value_max],
+                    xaxis="x2",
+                    name=_tel,
+                    showlegend=False,
+                    mode="lines",
+                    line=dict(color=color, width=0.7)
+                ))
+        fig.update_layout(
+            xaxis2=dict(
+                overlaying="x",
+                range=[0, max_density / density_width],
+                visible=False
+            )
+        )
+
+    def _calc_sun_marks(self, start: datetime.datetime, end: datetime.datetime) -> None:
+        """
+        Calculate bands marking the evening and the morning: golden gradient growing to the sunset (and fading
+        after the sunrise) and a twilight band from the sunset to -18 deg (and from -18 deg to the sunrise).
+        """
+        self._sun_marks = []
+        if self._site is None:
+            return
+        lat, lon, elev = self._site
+        try:
+            sunset = calculate_sun_rise_set(date=start, horiz_height=0, sunrise=False,
+                                            latitude=lat, longitude=lon, elevation=elev)
+            dusk = calculate_sun_rise_set(date=start, horiz_height=self._TWILIGHT_ALT, sunrise=False,
+                                          latitude=lat, longitude=lon, elevation=elev)
+            dawn = calculate_sun_rise_set(date=start, horiz_height=self._TWILIGHT_ALT, sunrise=True,
+                                          latitude=lat, longitude=lon, elevation=elev)
+            sunrise = calculate_sun_rise_set(date=start, horiz_height=0, sunrise=True,
+                                             latitude=lat, longitude=lon, elevation=elev)
+        except Exception as e:
+            logger.warning(f"Can not calculate sun events: {e}")
+            return
+        if None in (sunset, dusk, dawn, sunrise) or not (start <= sunset < dusk < dawn < sunrise <= end):
+            logger.warning(f"Sun events out of the chart: {sunset} {dusk} {dawn} {sunrise}")
+            return
+        self._sun_marks.append((sunset, dusk, self._TWILIGHT_COLOR, self._TWILIGHT_ALPHA))
+        self._sun_marks.append((dawn, sunrise, self._TWILIGHT_COLOR, self._TWILIGHT_ALPHA))
+        step = self._SUN_TIME / self._SUN_STEPS
+        for n in range(self._SUN_STEPS):
+            alpha = self._SUN_ALPHA * (1 - n / self._SUN_STEPS)
+            self._sun_marks.append((sunset - (n + 1) * step, sunset - n * step, self._SUN_COLOR, alpha))
+            self._sun_marks.append((sunrise + n * step, sunrise + (n + 1) * step, self._SUN_COLOR, alpha))
+
+    def add_sun_marks(self, fig: go.Figure) -> None:
+        for x0, x1, color, alpha in self._sun_marks:
+            fig.add_vrect(x0=x0, x1=x1, fillcolor=color, opacity=alpha, line_width=0, layer="below")
 
     async def build(self) -> None:
         tim_ax = self._timezone_axes
@@ -122,6 +269,7 @@ class ChartBuilder:
 
         stop = datetime.datetime.now(datetime.timezone.utc)
         logger.info(f"preparing data for plots completed. Process takes: {(stop - start).total_seconds()}")
+        self._calc_sun_marks(start=weather_hours[0], end=weather_hours[-1])
         start = datetime.datetime.now(datetime.timezone.utc)
         if max_wind > ChartBuilder._WIND_AREA2:
             wind_red_area_top = max_wind + ChartBuilder._SCALE_MARGIN
@@ -142,6 +290,7 @@ class ChartBuilder:
                            line_width=0, fillcolor="yellow", opacity=0.2)
         fig_wind.add_hrect(y0=ChartBuilder._WIND_AREA2, y1=wind_red_area_top,
                            line_width=0, fillcolor="red", opacity=0.2)
+        self.add_sun_marks(fig=fig_wind)
         self._image_wind_byte = fig_wind.to_image(format="png")
         await asyncio.sleep(0)
 
@@ -155,6 +304,7 @@ class ChartBuilder:
             margin=self._MARGIN_DICT
             )
         fig_temperature.add_trace(go.Scatter(x=weather_hours, y=temperatures))
+        self.add_sun_marks(fig=fig_temperature)
         self._image_temperature_byte = fig_temperature.to_image(format="png")
         await asyncio.sleep(0)
 
@@ -168,6 +318,7 @@ class ChartBuilder:
             margin=self._MARGIN_DICT
             )
         fig_humidity.add_trace(go.Scatter(x=weather_hours, y=humiditys))
+        self.add_sun_marks(fig=fig_humidity)
         self._image_humidity_byte = fig_humidity.to_image(format="png")
         await asyncio.sleep(0)
         logger.info(f"Chart humidity done")
@@ -182,6 +333,7 @@ class ChartBuilder:
             margin=self._MARGIN_DICT
             )
         fig_pressure.add_trace(go.Scatter(x=weather_hours, y=pressures))
+        self.add_sun_marks(fig=fig_pressure)
         self._image_pressure_byte = fig_pressure.to_image(format="png")
         logger.info(f"Chart pressure done")
 
@@ -194,9 +346,9 @@ class ChartBuilder:
             height=self._HEIGHT,
             margin=self._MARGIN_DICT,
             legend=dict(
-                x=0.01,
+                x=0.99,
                 y=0.99,
-                xanchor="left",
+                xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
                 borderwidth=0
@@ -205,6 +357,7 @@ class ChartBuilder:
         fig_fwhm.update_xaxes(
             range=[weather_hours[0], weather_hours[-1]]
         )
+        fwhm_density = {}
         for _tel, _tel_dat in self._data_fwhm.items():
             fwhm = []
             hours = []
@@ -241,6 +394,10 @@ class ChartBuilder:
                     )
                 )
             ))
+            fwhm_density[_tel] = {'color': color, 'values': fwhm}
+        self.add_densities(fig=fig_fwhm, data=fwhm_density, start=weather_hours[0], end=weather_hours[-1],
+                           mark_max=True)
+        self.add_sun_marks(fig=fig_fwhm)
         self._image_fwhm_byte = fig_fwhm.to_image(format="png")
         logger.info(f"Chart fwhm done")
 
@@ -253,9 +410,9 @@ class ChartBuilder:
             height=self._HEIGHT,
             margin=self._MARGIN_DICT,
             legend=dict(
-                x=0.01,
+                x=0.99,
                 y=0.99,
-                xanchor="left",
+                xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
                 borderwidth=0
@@ -264,6 +421,7 @@ class ChartBuilder:
         fig_quality_qmap.update_xaxes(
             range=[weather_hours[0], weather_hours[-1]]
         )
+        quality_qmap_density = {}
         for _tel, _tel_dat in self._data_quality_qmap.items():
             quality_qmap = []
             hours = []
@@ -300,6 +458,10 @@ class ChartBuilder:
                     )
                 )
             ))
+            quality_qmap_density[_tel] = {'color': color, 'values': quality_qmap}
+        self.add_densities(fig=fig_quality_qmap, data=quality_qmap_density, start=weather_hours[0],
+                            end=weather_hours[-1])
+        self.add_sun_marks(fig=fig_quality_qmap)
         self._image_quality_qmap_byte = fig_quality_qmap.to_image(format="png")
         logger.info(f"Chart quality done")
 
@@ -312,9 +474,9 @@ class ChartBuilder:
             height=self._HEIGHT,
             margin=self._MARGIN_DICT,
             legend=dict(
-                x=0.01,
+                x=0.99,
                 y=0.99,
-                xanchor="left",
+                xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
                 borderwidth=0
@@ -385,8 +547,81 @@ class ChartBuilder:
                 width=2
             )
         ))
+        self.add_sun_marks(fig=fig_phot_zero)
         self._image_phot_zero_byte = fig_phot_zero.to_image(format="png")
         logger.info(f"Chart photometric zero done")
+
+        # clouds
+        fig_clouds = go.Figure(layout_yaxis_range=[0, self._CLOUDS_BAND[1]])
+        fig_clouds.update_layout(
+            title_text='<b>Clouds [% of sky]</b>', title_x=0.5,
+            # xaxis_title=f"<b>UTC{'+' if tim_ax >= 0 else ''}{tim_ax}</b>",
+            width=self._WIDTH,
+            height=self._HEIGHT,
+            margin=self._MARGIN_DICT,
+            barmode="overlay",
+            legend=dict(
+                x=0.99,
+                y=0.85,
+                xanchor="right",
+                yanchor="top",
+                bgcolor="rgba(255,255,255,0.6)",
+                borderwidth=0
+            )
+        )
+        fig_clouds.update_xaxes(
+            range=[weather_hours[0], weather_hours[-1]]
+        )
+        fig_clouds.update_yaxes(
+            tickvals=[0, 50, 100]
+        )
+        clouds = sorted(self._data_clouds, key=lambda p: p.date)
+        # split into segments on gaps between frames
+        segments = []
+        for clouds_point in clouds:
+            if segments and clouds_point.date - segments[-1][-1].date <= self._CLOUDS_MAX_GAP:
+                segments[-1].append(clouds_point)
+            else:
+                segments.append([clouds_point])
+        for n, segment in enumerate(segments):
+            hours = [p.date for p in segment]
+            for name, color, values in [('thin', self._CLOUDS_YELLOW_COLOR, [p.yellow * 100 for p in segment]),
+                                        ('thick', self._CLOUDS_RED_COLOR, [p.red * 100 for p in segment])]:
+                fig_clouds.add_trace(go.Scatter(
+                    x=hours,
+                    y=values,
+                    name=name,
+                    legendgroup=name,
+                    showlegend=(n == 0),
+                    mode="lines",
+                    fill="tozeroy",
+                    fillcolor=self.hex_to_rgba(hex_color=color, alpha=0.6),
+                    line=dict(
+                        color=color,
+                        width=0
+                    )
+                ))
+        # state band, nothing when clear
+        for state, color in self._CLOUDS_STATE_COLORS.items():
+            hours = [p.date for p in clouds if p.state == state]
+            if not hours:
+                continue
+            fig_clouds.add_trace(go.Bar(
+                x=hours,
+                y=[self._CLOUDS_BAND[1] - self._CLOUDS_BAND[0]] * len(hours),
+                base=self._CLOUDS_BAND[0],
+                width=self._CLOUDS_FRAME_MS,
+                name=state,
+                showlegend=False,
+                marker=dict(
+                    color=color,
+                    line=dict(width=0),
+                    pattern=dict(shape="/" if state == 'veil' else "", fgcolor='white')
+                )
+            ))
+        self.add_sun_marks(fig=fig_clouds)
+        self._image_clouds_byte = fig_clouds.to_image(format="png")
+        logger.info(f"Chart clouds done")
 
         # power
         # {'ts': [2025, 12, 29, 12, 0, 4, 954440], 'version': '3.2.1',
@@ -479,6 +714,7 @@ class ChartBuilder:
                 side="right"
             ),
         )
+        self.add_sun_marks(fig=fig_power)
         self._image_power_byte = fig_power.to_image(format="png")
         logger.info(f"Chart power done")
 

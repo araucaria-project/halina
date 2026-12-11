@@ -35,6 +35,7 @@ class EmailBuilder:
         self._power_chart = None
         self._quality_qmap_chart = None
         self._phot_zero_chart = None
+        self._clouds_chart = None
         self._data_files = None
 
     def set_subject(self, subject: str) -> None:
@@ -123,6 +124,13 @@ class EmailBuilder:
         self.set_phot_zero_chart(chart)
         return self
 
+    def set_clouds_chart(self, chart: bytes):
+        self._clouds_chart = chart
+
+    def clouds_chart(self, chart: bytes):
+        self.set_clouds_chart(chart)
+        return self
+
     def set_power_chart(self, chart: bytes):
         self._power_chart = chart
 
@@ -182,6 +190,9 @@ class EmailBuilder:
 
         await EmailBuilder._add_chart_to_message(message=message, chart=self._phot_zero_chart,
                                                  chart_name="phot_zero_chart")
+
+        await EmailBuilder._add_chart_to_message(message=message, chart=self._clouds_chart,
+                                                 chart_name="clouds_chart")
 
         await EmailBuilder._add_chart_to_message(message=message, chart=self._power_chart,
                                                  chart_name="power_chart")
