@@ -17,6 +17,7 @@ from halina.email_rapport.email_sender import EmailSender
 from halina.email_rapport.power_data_collector import PowerDataCollector
 from halina.email_rapport.telescope_data_collector import TelescopeDtaCollector
 from halina.email_rapport.chart_builder import ChartBuilder
+from halina.email_rapport.clouds_data_collector import CloudsDataCollector
 from halina.email_rapport.weather_data_collector import WeatherDataCollector
 from halina.service_nats_dependent import ServiceNatsDependent
 from pyaraucaria.ephemeris import moon_phase
@@ -127,9 +128,11 @@ class EmailRapportService(ServiceNatsDependent):
         # weather collector
         weather_data_coll = WeatherDataCollector()
         power_data_coll = PowerDataCollector()
+        clouds_data_coll = CloudsDataCollector()
         coro = [i.collect_data() for i in telescopes.values()]
         coro.append(weather_data_coll.collect_data())
         coro.append(power_data_coll.collect_data())
+        coro.append(clouds_data_coll.collect_data())
         # hard deadline: a single stuck reader must not block the report (and every following
         # night) forever — on timeout we still send an email built from the partial data
         completed = await gather_with_hard_deadline(coro, timeout=self._collection_timeout,
@@ -189,6 +192,12 @@ class EmailRapportService(ServiceNatsDependent):
         chart_builder.set_data_quality_qmap(quality_qmap_data)
         chart_builder.set_data_phot_zero(phot_zero_data)
         chart_builder.set_data_power(power_data_coll.data_points)
+        chart_builder.set_data_clouds(clouds_data_coll.data_clouds)
+        chart_builder.set_site(
+            lat=telescopes[self._telescopes[0]].tel_lat,
+            lon=telescopes[self._telescopes[0]].tel_lon,
+            elev=telescopes[self._telescopes[0]].tel_elev
+        )
         await chart_builder.build()
 
         subject = f"Night Report - {night}" if completed else f"Night Report - {night} [INCOMPLETE DATA]"
@@ -205,6 +214,7 @@ class EmailRapportService(ServiceNatsDependent):
                          .fwhm_hart(chart_builder.get_image_fwhm_byte())
                          .quality_qmap_chart(chart_builder.get_image_quality_qmap_byte())
                          .phot_zero_chart(chart_builder.get_image_phot_zero_byte())
+                         .clouds_chart(chart_builder.get_image_clouds_byte())
                          .power_chart(chart_builder.get_image_power_byte())
                          .data_files(_data_files)
                          )
