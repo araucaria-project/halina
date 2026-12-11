@@ -31,27 +31,26 @@ class ChartBuilder:
         'solar_power': {'color': '#FFA500', 'name': 'Solar [W]'},
         'power_consume': {'color': '#7CFC00', 'name': 'Consume [W]'}
     }
-    # the same colours as oca_monitor clouds chart, twilight: Sun above -18 deg, clouds not measured
-    _CLOUDS_STATE_COLORS = {'thin': '#f6ce46', 'veil': '#f6ce46', 'cloudy': '#f28c28', 'overcast': '#ea4d3d',
-                            'twilight': '#90caf9'}
+    # the same colours as oca_monitor clouds chart
     _CLOUDS_YELLOW_COLOR = '#f6ce46'
     _CLOUDS_RED_COLOR = '#ea4d3d'
-    _CLOUDS_BAND = (100, 112)  # state band above the shares of the sky [%]
     _CLOUDS_MAX_GAP = datetime.timedelta(minutes=15)  # longer gaps break the areas
-    _CLOUDS_FRAME_MS = 2.4 * 60 * 1000  # width of one frame in the band
     _DENSITY_POINTS = 200
     _DENSITY_TO_HOUR = 15  # densities take the start of the chart up to this hour, before the night, next to the scale
     _DENSITY_WIDTH = 0.125  # part of the chart width taken by the highest density, if the hour is out of the chart
     _DENSITY_ALPHA = 0.3
     _DENSITY_MAX_MARK = datetime.timedelta(hours=1)  # length of the line at the density maximum, from the scale
     # Sun marks: golden gradient of the Sun before the sunset (after the sunrise), then a twilight band from 0 deg
-    # to -18 deg, nothing in the night
+    # to -18 deg and a darker night band
     _TWILIGHT_ALT = -18
-    _TWILIGHT_COLOR = '#3f51b5'
-    _TWILIGHT_ALPHA = 0.15
+    _TWILIGHT_COLOR = '#64b5f6'
+    _TWILIGHT_ALPHA = 0.25
+    _NIGHT_COLOR = '#1a237e'
+    _NIGHT_ALPHA = 0.07
     _SUN_COLOR = '#f5b800'
-    _SUN_ALPHA = 0.35
-    _SUN_TIME = datetime.timedelta(minutes=30)
+    _SUN_ALPHA = 0.15
+    _SUN_TIME = datetime.timedelta(minutes=45)
+    _LEGEND_FONT_SIZE = 10  # plotly default 12
     _SUN_STEPS = 20
 
     def __init__(self):
@@ -211,7 +210,8 @@ class ChartBuilder:
     def _calc_sun_marks(self, start: datetime.datetime, end: datetime.datetime) -> None:
         """
         Calculate bands marking the evening and the morning: golden gradient growing to the sunset (and fading
-        after the sunrise) and a twilight band from the sunset to -18 deg (and from -18 deg to the sunrise).
+        after the sunrise), a twilight band from the sunset to -18 deg (and from -18 deg to the sunrise) and
+        a darker night band between.
         """
         self._sun_marks = []
         if self._site is None:
@@ -233,6 +233,7 @@ class ChartBuilder:
             logger.warning(f"Sun events out of the chart: {sunset} {dusk} {dawn} {sunrise}")
             return
         self._sun_marks.append((sunset, dusk, self._TWILIGHT_COLOR, self._TWILIGHT_ALPHA))
+        self._sun_marks.append((dusk, dawn, self._NIGHT_COLOR, self._NIGHT_ALPHA))
         self._sun_marks.append((dawn, sunrise, self._TWILIGHT_COLOR, self._TWILIGHT_ALPHA))
         step = self._SUN_TIME / self._SUN_STEPS
         for n in range(self._SUN_STEPS):
@@ -351,6 +352,7 @@ class ChartBuilder:
                 xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
+                font=dict(size=self._LEGEND_FONT_SIZE),
                 borderwidth=0
             )
         )
@@ -415,6 +417,7 @@ class ChartBuilder:
                 xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
+                font=dict(size=self._LEGEND_FONT_SIZE),
                 borderwidth=0
             )
         )
@@ -479,6 +482,7 @@ class ChartBuilder:
                 xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
+                font=dict(size=self._LEGEND_FONT_SIZE),
                 borderwidth=0
             )
         )
@@ -552,20 +556,20 @@ class ChartBuilder:
         logger.info(f"Chart photometric zero done")
 
         # clouds
-        fig_clouds = go.Figure(layout_yaxis_range=[0, self._CLOUDS_BAND[1]])
+        fig_clouds = go.Figure(layout_yaxis_range=[0, 100])
         fig_clouds.update_layout(
             title_text='<b>Clouds [% of sky]</b>', title_x=0.5,
             # xaxis_title=f"<b>UTC{'+' if tim_ax >= 0 else ''}{tim_ax}</b>",
             width=self._WIDTH,
             height=self._HEIGHT,
             margin=self._MARGIN_DICT,
-            barmode="overlay",
             legend=dict(
                 x=0.99,
-                y=0.85,
+                y=0.99,
                 xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.6)",
+                font=dict(size=self._LEGEND_FONT_SIZE),
                 borderwidth=0
             )
         )
@@ -583,7 +587,7 @@ class ChartBuilder:
                 segments[-1].append(clouds_point)
             else:
                 segments.append([clouds_point])
-        for n, segment in enumerate(segments):
+        for segment in segments:
             hours = [p.date for p in segment]
             for name, color, values in [('thin', self._CLOUDS_YELLOW_COLOR, [p.yellow * 100 for p in segment]),
                                         ('thick', self._CLOUDS_RED_COLOR, [p.red * 100 for p in segment])]:
@@ -591,8 +595,7 @@ class ChartBuilder:
                     x=hours,
                     y=values,
                     name=name,
-                    legendgroup=name,
-                    showlegend=(n == 0),
+                    showlegend=False,
                     mode="lines",
                     fill="tozeroy",
                     fillcolor=self.hex_to_rgba(hex_color=color, alpha=0.6),
@@ -601,22 +604,17 @@ class ChartBuilder:
                         width=0
                     )
                 ))
-        # state band, nothing when clear
-        for state, color in self._CLOUDS_STATE_COLORS.items():
-            hours = [p.date for p in clouds if p.state == state]
-            if not hours:
-                continue
-            fig_clouds.add_trace(go.Bar(
-                x=hours,
-                y=[self._CLOUDS_BAND[1] - self._CLOUDS_BAND[0]] * len(hours),
-                base=self._CLOUDS_BAND[0],
-                width=self._CLOUDS_FRAME_MS,
-                name=state,
-                showlegend=False,
+        # legend as small squares, the legend of a filled area is a big bar
+        for name, color in [('thin', self._CLOUDS_YELLOW_COLOR), ('thick', self._CLOUDS_RED_COLOR)]:
+            fig_clouds.add_trace(go.Scatter(
+                x=[None],
+                y=[None],
+                name=name,
+                mode="markers",
                 marker=dict(
-                    color=color,
-                    line=dict(width=0),
-                    pattern=dict(shape="/" if state == 'veil' else "", fgcolor='white')
+                    symbol="square",
+                    size=8,
+                    color=self.hex_to_rgba(hex_color=color, alpha=0.6)
                 )
             ))
         self.add_sun_marks(fig=fig_clouds)
@@ -640,6 +638,7 @@ class ChartBuilder:
                 xanchor="right",
                 yanchor="top",
                 bgcolor="rgba(255,255,255,0.4)",
+                font=dict(size=self._LEGEND_FONT_SIZE),
                 borderwidth=0
             )
         )
