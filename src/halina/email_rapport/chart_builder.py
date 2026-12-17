@@ -36,10 +36,12 @@ class ChartBuilder:
     _CLOUDS_RED_COLOR = '#ea4d3d'
     _CLOUDS_MAX_GAP = datetime.timedelta(minutes=15)  # longer gaps break the areas
     _DENSITY_POINTS = 200
-    _DENSITY_TO_HOUR = 15  # densities take the start of the chart up to this hour, before the night, next to the scale
+    _DENSITY_TO_HOUR = 19  # top of every density reaches this hour (from the start of the chart, next to the scale)
     _DENSITY_WIDTH = 0.125  # part of the chart width taken by the highest density, if the hour is out of the chart
-    _DENSITY_ALPHA = 0.3
-    _DENSITY_MAX_MARK = datetime.timedelta(hours=1)  # length of the line at the density maximum, from the scale
+    _DENSITY_ALPHA = 0.12  # fill of the density
+    _DENSITY_LINE_WIDTH = 1  # outline of the density
+    _DENSITY_LABEL_FONT_SIZE = 9  # value at the top of the density
+    _DENSITY_LABEL_GAP = 0.1  # minimal distance between the values at the tops, part of the values range
     # Sun marks: golden gradient of the Sun before the sunset (after the sunrise), then a twilight band from 0 deg
     # to -18 deg and a darker night band
     _TWILIGHT_ALT = -18
@@ -137,19 +139,49 @@ class ChartBuilder:
         b = int(hex_color[4:6], 16)
         return f"rgba({r},{g},{b},{alpha})"
 
+    @staticmethod
+    def _spread_labels(values: List[float], min_gap: float) -> List[float]:
+        """
+        Positions of the labels: as close to the values as possible, but at least min_gap apart.
+        Close labels are pushed apart symmetrically around their values.
+
+        :param values: positions of the values
+        :param min_gap: minimal distance between the labels
+        :return: positions of the labels, in the order of values
+        """
+        order = sorted(range(len(values)), key=lambda i: values[i])
+        # groups of labels which touch each other: [first index in order, last index in order, start position]
+        groups = []
+        for k, i in enumerate(order):
+            groups.append([k, k, values[i]])
+            # merge with the previous groups while they overlap
+            while len(groups) > 1:
+                prev, last = groups[-2], groups[-1]
+                if prev[2] + (prev[1] - prev[0] + 1) * min_gap <= last[2]:
+                    break
+                first, end = prev[0], last[1]
+                # group centered on the mean of its values
+                mean = sum(values[order[j]] for j in range(first, end + 1)) / (end - first + 1)
+                groups[-2:] = [[first, end, mean - (end - first) * min_gap / 2]]
+        result = [0.0] * len(values)
+        for first, end, pos in groups:
+            for j in range(first, end + 1):
+                result[order[j]] = pos + (j - first) * min_gap
+        return result
+
     def add_densities(self, fig: go.Figure, data: Dict[str, Dict[str, Union[str, List[float]]]],
                       start: datetime.datetime, end: datetime.datetime, mark_max: bool = False) -> None:
         """
         Add transparent density curves (gaussian KDE) of the values of each telescope, they grow from the left edge
-        of the chart (the scale) to _DENSITY_TO_HOUR. Density is multiplied by the number of values, so a telescope
-        with more frames has a bigger curve, like in a histogram.
+        of the chart (the scale). Every curve is normalized to its own maximum, so the top of each curve reaches
+        _DENSITY_TO_HOUR, no matter how many values the telescope has.
 
         :param fig: chart to add densities
         :param data: {tel: {'color': color, 'values': values}}
         :param start: start of the chart time axis
         :param end: end of the chart time axis
-        :param mark_max: add a thin horizontal line at the density maximum of each telescope, from the scale,
-            _DENSITY_MAX_MARK long
+        :param mark_max: add a thin horizontal line from the scale to the top of each curve, with the value
+            at the top (format x.x)
         """
         density_to = start.replace(hour=self._DENSITY_TO_HOUR, minute=0, second=0, microsecond=0)
         if start < density_to < end:
@@ -162,17 +194,18 @@ class ChartBuilder:
         if not all_values:
             return
         grid = np.linspace(min(all_values), max(all_values), self._DENSITY_POINTS)
-        max_density = 0
         maxima = []
         for _tel, _tel_dat in data.items():
             values = [v for v in _tel_dat['values'] if v is not None and np.isfinite(v)]
             try:
-                density = gaussian_kde(values)(grid) * len(values)
+                density = gaussian_kde(values)(grid)
             except (ValueError, np.linalg.LinAlgError):
                 # too few or identical values
                 continue
-            max_density = max(max_density, float(density.max()))
-            maxima.append((float(density.max()), float(grid[np.argmax(density)]), _tel, _tel_dat['color']))
+            if not np.isfinite(density.max()) or density.max() <= 0:
+                continue
+            density = density / density.max()  # top of every curve = 1 -> _DENSITY_TO_HOUR
+            maxima.append((float(grid[np.argmax(density)]), _tel, _tel_dat['color']))
             fig.add_trace(go.Scatter(
                 x=density,
                 y=grid,
@@ -182,16 +215,16 @@ class ChartBuilder:
                 mode="lines",
                 fill="tozerox",
                 fillcolor=self.hex_to_rgba(hex_color=_tel_dat['color'], alpha=self._DENSITY_ALPHA),
-                line=dict(width=0)
+                line=dict(color=_tel_dat['color'], width=self._DENSITY_LINE_WIDTH)
             ))
-        if max_density == 0:
+        if not maxima:
             return
         if mark_max:
-            # x2 axis spans the whole chart: max_density / density_width
-            mark = max_density / density_width * (self._DENSITY_MAX_MARK / (end - start))
-            for density_max, value_max, _tel, color in maxima:
+            label_y = self._spread_labels(values=[m[0] for m in maxima],
+                                          min_gap=(grid[-1] - grid[0]) * self._DENSITY_LABEL_GAP)
+            for (value_max, _tel, color), y in zip(maxima, label_y):
                 fig.add_trace(go.Scatter(
-                    x=[0, mark],
+                    x=[0, 1],
                     y=[value_max, value_max],
                     xaxis="x2",
                     name=_tel,
@@ -199,10 +232,23 @@ class ChartBuilder:
                     mode="lines",
                     line=dict(color=color, width=0.7)
                 ))
+                # label may be moved up or down from the line, so labels of close maxima do not overlap
+                fig.add_trace(go.Scatter(
+                    x=[1],
+                    y=[y],
+                    xaxis="x2",
+                    name=_tel,
+                    showlegend=False,
+                    mode="text",
+                    text=[f"{value_max:.1f}"],
+                    textposition="middle right",
+                    textfont=dict(color=color, size=self._DENSITY_LABEL_FONT_SIZE),
+                    hoverinfo="skip"
+                ))
         fig.update_layout(
             xaxis2=dict(
                 overlaying="x",
-                range=[0, max_density / density_width],
+                range=[0, 1 / density_width],
                 visible=False
             )
         )
